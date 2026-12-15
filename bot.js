@@ -1,431 +1,501 @@
-const TelegramBot = require(‘node-telegram-bot-api’);
-const cron = require(‘node-cron’);
-const axios = require(‘axios’);
-const { Client } = require(‘pg’);
+'use strict';
 
-// CONFIGURAZIONE
-const BOT_TOKEN = ‘8374202434:AAHzmTy6CaBvDgaIc6RFV72ibC769fNT3hM’;
+const http = require('http');
+const TelegramBot = require('node-telegram-bot-api');
+const cron = require('node-cron');
+const axios = require('axios');
+const { Client } = require('pg');
+
+// ─── CONFIGURAZIONE (tutto da variabili d'ambiente, niente segreti nel codice) ───
+const BOT_TOKEN = process.env.BOT_TOKEN;
 const DATABASE_URL = process.env.DATABASE_URL;
+const ADMIN_ID = process.env.ADMIN_ID ? Number(process.env.ADMIN_ID) : null;
+const PREMIUM_CONTACT = process.env.PREMIUM_CONTACT || '';
+const PRICE_API_URL = process.env.PRICE_API_URL || 'https://api.gold-api.com/price/XAU';
+const PRICE_INTERVAL_SEC = Number(process.env.PRICE_INTERVAL_SEC || 60);
+const DATABASE_SSL = process.env.DATABASE_SSL === 'true';
+const PORT = Number(process.env.PORT || 3000);
+const TIMEZONE = 'Europe/Rome';
 
-// Inizializza bot
-const bot = new TelegramBot(BOT_TOKEN, { polling: true });
-console.log(‘🤖 Bot inizializzato…’);
+const FREE_SIGNALS_PER_DAY = 3;
+const HISTORY_SIZE = 200;      // campioni tenuti in memoria e nel database
+const MIN_SAMPLES = 60;        // campioni minimi per calcolare gli indicatori
+const STALE_MINUTES = 15;      // oltre questo, il prezzo è considerato non aggiornato
+const SL_PCT = 0.005;          // stop loss: 0,5% dal prezzo di ingresso
+const TP_PCT = 0.01;           // take profit: 1% dal prezzo di ingresso (R/R 2:1)
 
-// Database
+if (!BOT_TOKEN) {
+  console.error('❌ Manca BOT_TOKEN. Impostalo con: fly secrets set BOT_TOKEN=...');
+  process.exit(1);
+}
+if (!DATABASE_URL) {
+  console.error('❌ Manca DATABASE_URL.');
+  process.exit(1);
+}
+
 const db = new Client({
-connectionString: DATABASE_URL,
-ssl: { rejectUnauthorized: false }
+  connectionString: DATABASE_URL,
+  ssl: DATABASE_SSL ? { rejectUnauthorized: false } : false,
 });
 
-db.connect()
-.then(() => console.log(‘✅ Database connesso’))
-.catch(err => console.error(‘❌ Errore database:’, err));
+let bot;
 
-// Crea tabelle
-db.query(`
-CREATE TABLE IF NOT EXISTS users (
-user_id BIGINT PRIMARY KEY,
-username TEXT,
-first_name TEXT,
-is_premium BOOLEAN DEFAULT FALSE,
-subscription_end TIMESTAMP,
-signals_today INTEGER DEFAULT 0,
-last_signal_date DATE DEFAULT CURRENT_DATE,
-created_at TIMESTAMP DEFAULT NOW()
-);
+// ─── PREZZO REALE ───
+let priceHistory = [];         // [{ price, at: Date }]
+let lastPriceAt = null;        // momento dell'ultimo prezzo ricevuto dalla fonte
+let lastSourceTimestamp = null;
 
-CREATE TABLE IF NOT EXISTS signals_sent (
-id SERIAL PRIMARY KEY,
-signal_type TEXT,
-price DECIMAL,
-confidence DECIMAL,
-sent_at TIMESTAMP DEFAULT NOW()
-);
-`).then(() => console.log(‘✅ Tabelle create’));
-
-// Variabili
-let goldPrice = 2045.50;
-let priceHistory = [];
-
-// Simula prezzo oro
-setInterval(() => {
-const change = (Math.random() - 0.5) * 2;
-goldPrice = Math.max(1800, Math.min(2200, goldPrice + change));
-priceHistory.push(goldPrice);
-if (priceHistory.length > 100) priceHistory.shift();
-}, 5000);
-
-// Reset segnali giornalieri
-cron.schedule(‘0 0 * * *’, async () => {
-await db.query(‘UPDATE users SET signals_today = 0, last_signal_date = CURRENT_DATE’);
-console.log(‘🔄 Contatori resettati’);
-});
-
-// Funzioni utility
-async function canReceiveSignal(userId) {
-const result = await db.query(
-‘SELECT is_premium, signals_today FROM users WHERE user_id = $1’,
-[userId]
-);
-if (!result.rows[0]) return false;
-const user = result.rows[0];
-if (user.is_premium) return true;
-return user.signals_today < 3;
+function currentPrice() {
+  return priceHistory.length ? priceHistory[priceHistory.length - 1].price : null;
 }
 
-async function incrementSignalCount(userId) {
-await db.query(
-‘UPDATE users SET signals_today = signals_today + 1 WHERE user_id = $1’,
-[userId]
-);
+function isPriceStale() {
+  return !lastPriceAt || Date.now() - lastPriceAt.getTime() > STALE_MINUTES * 60 * 1000;
 }
 
-// Analisi tecnica
+async function loadHistory() {
+  const res = await db.query(
+    'SELECT price, recorded_at FROM price_history ORDER BY recorded_at DESC LIMIT $1',
+    [HISTORY_SIZE]
+  );
+  priceHistory = res.rows.reverse().map(r => ({ price: Number(r.price), at: r.recorded_at }));
+  if (priceHistory.length) lastPriceAt = priceHistory[priceHistory.length - 1].at;
+  console.log(`📈 Storico caricato: ${priceHistory.length} prezzi`);
+}
+
+async function fetchPrice() {
+  try {
+    const { data } = await axios.get(PRICE_API_URL, { timeout: 10000 });
+    const price = Number(data.price);
+    if (!Number.isFinite(price) || price <= 0) throw new Error('prezzo non valido');
+
+    // Salva solo quando la fonte pubblica un prezzo nuovo (a mercato chiuso non cambia)
+    if (data.updatedAt && data.updatedAt === lastSourceTimestamp) return;
+    lastSourceTimestamp = data.updatedAt || null;
+
+    const at = new Date();
+    priceHistory.push({ price, at });
+    if (priceHistory.length > HISTORY_SIZE) priceHistory.shift();
+    lastPriceAt = at;
+
+    await db.query('INSERT INTO price_history (price, recorded_at) VALUES ($1, $2)', [price, at]);
+  } catch (err) {
+    console.error('⚠️ Errore lettura prezzo:', err.message);
+  }
+}
+
+// ─── INDICATORI ───
+function ema(values, period) {
+  const k = 2 / (period + 1);
+  const out = [values[0]];
+  for (let i = 1; i < values.length; i++) out.push(values[i] * k + out[i - 1] * (1 - k));
+  return out;
+}
+
+function rsi(values, period = 14) {
+  let gain = 0, loss = 0;
+  for (let i = 1; i <= period; i++) {
+    const d = values[i] - values[i - 1];
+    if (d > 0) gain += d; else loss -= d;
+  }
+  let avgGain = gain / period, avgLoss = loss / period;
+  for (let i = period + 1; i < values.length; i++) {
+    const d = values[i] - values[i - 1];
+    avgGain = (avgGain * (period - 1) + Math.max(d, 0)) / period;
+    avgLoss = (avgLoss * (period - 1) + Math.max(-d, 0)) / period;
+  }
+  if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
+  return 100 - 100 / (1 + avgGain / avgLoss);
+}
+
+// Restituisce null se non ci sono abbastanza dati aggiornati.
 function generateSignal() {
-if (priceHistory.length < 20) {
-return {
-type: ‘HOLD’,
-confidence: 50,
-entry: goldPrice.toFixed(2),
-stopLoss: (goldPrice - 10).toFixed(2),
-takeProfit: (goldPrice + 20).toFixed(2),
-rsi: ‘50.0’,
-macd: ‘0.00’,
-trend: ‘NEUTRAL’,
-momentum: ‘NEUTRAL’,
-sma20: goldPrice.toFixed(2),
-sma50: goldPrice.toFixed(2),
-riskReward: ‘2.00’
-};
+  if (priceHistory.length < MIN_SAMPLES || isPriceStale()) return null;
+
+  const prices = priceHistory.map(p => p.price);
+  const last = prices[prices.length - 1];
+  const ema20 = ema(prices, 20).pop();
+  const ema50 = ema(prices, 50).pop();
+  const ema12 = ema(prices, 12);
+  const ema26 = ema(prices, 26);
+  const macdLine = ema12.map((v, i) => v - ema26[i]);
+  const signalLine = ema(macdLine, 9);
+  const macd = macdLine[macdLine.length - 1];
+  const macdSignal = signalLine[signalLine.length - 1];
+  const hist = macd - macdSignal;
+  const prevHist = macdLine[macdLine.length - 2] - signalLine[signalLine.length - 2];
+  const rsiValue = rsi(prices);
+
+  const uptrend = ema20 > ema50;
+  let type = 'HOLD';
+  if (uptrend && hist > 0 && rsiValue < 70) type = 'BUY';
+  else if (!uptrend && hist < 0 && rsiValue > 30) type = 'SELL';
+
+  // Concordanza degli indicatori (non è una probabilità di successo)
+  let agreement = null;
+  if (type !== 'HOLD') {
+    agreement = 60;
+    if (Math.abs(hist) > Math.abs(prevHist)) agreement += 15;           // momentum in aumento
+    if (type === 'BUY' ? rsiValue < 55 : rsiValue > 45) agreement += 15; // spazio prima di ipercomprato/ipervenduto
+  }
+
+  const result = {
+    type,
+    agreement,
+    price: last,
+    rsi: rsiValue,
+    macd,
+    hist,
+    ema20,
+    ema50,
+    trend: uptrend ? 'RIALZISTA 📈' : 'RIBASSISTA 📉',
+    momentum: hist > 0 ? 'POSITIVO 🟢' : 'NEGATIVO 🔴',
+  };
+  if (type === 'BUY') {
+    result.stopLoss = last * (1 - SL_PCT);
+    result.takeProfit = last * (1 + TP_PCT);
+  } else if (type === 'SELL') {
+    result.stopLoss = last * (1 + SL_PCT);
+    result.takeProfit = last * (1 - TP_PCT);
+  }
+  return result;
 }
 
-const prices = priceHistory.slice(-20);
-const lastPrice = prices[prices.length - 1];
-const sma20 = prices.reduce((a, b) => a + b, 0) / prices.length;
-const sma50 = priceHistory.slice(-50).reduce((a, b) => a + b, 0) / Math.min(priceHistory.length, 50);
+// ─── UTILITY ───
+const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const usd = n => '$' + n.toFixed(2);
+const send = (chatId, text) => bot.sendMessage(chatId, text.trim(), { parse_mode: 'HTML' });
 
-// RSI
-const changes = prices.slice(1).map((price, i) => price - prices[i]);
-const gains = changes.filter(c => c > 0);
-const losses = changes.filter(c => c < 0);
-const avgGain = gains.length > 0 ? gains.reduce((a, b) => a + b, 0) / changes.length : 0;
-const avgLoss = losses.length > 0 ? Math.abs(losses.reduce((a, b) => a + b, 0)) / changes.length : 0;
-const rs = avgGain / (avgLoss || 1);
-const rsi = 100 - (100 / (1 + rs));
+const DISCLAIMER = '⚠️ <i>Solo informazioni educative, non è una consulenza finanziaria. Il trading comporta il rischio di perdere il capitale.</i>';
 
-// MACD
-const ema12 = lastPrice * 0.3 + sma20 * 0.7;
-const ema26 = lastPrice * 0.1 + sma50 * 0.9;
-const macd = ema12 - ema26;
-
-const trend = sma20 > sma50 ? ‘UPTREND 📈’ : ‘DOWNTREND 📉’;
-const momentum = macd > 0 ? ‘BULLISH 🟢’ : ‘BEARISH 🔴’;
-
-let signal = ‘HOLD’;
-let confidence = 50;
-let entry = lastPrice;
-let stopLoss = 0;
-let takeProfit = 0;
-
-if (rsi < 30 && trend.includes(‘UPTREND’)) {
-signal = ‘BUY’;
-confidence = 75 + Math.random() * 20;
-stopLoss = entry - 15;
-takeProfit = entry + 35;
-} else if (rsi > 70 && trend.includes(‘DOWNTREND’)) {
-signal = ‘SELL’;
-confidence = 75 + Math.random() * 20;
-stopLoss = entry + 15;
-takeProfit = entry - 35;
-} else if (Math.abs(macd) > 5) {
-signal = macd > 0 ? ‘BUY’ : ‘SELL’;
-confidence = 65 + Math.random() * 15;
-stopLoss = signal === ‘BUY’ ? entry - 12 : entry + 12;
-takeProfit = signal === ‘BUY’ ? entry + 28 : entry - 28;
+function notReadyMessage() {
+  if (isPriceStale() && priceHistory.length) {
+    return '⏸️ Il prezzo dell\'oro non si aggiorna da più di ' + STALE_MINUTES +
+      ' minuti (probabilmente il mercato è chiuso). Nessun segnale disponibile ora.';
+  }
+  const missing = MIN_SAMPLES - priceHistory.length;
+  return `⏳ Sto ancora raccogliendo i prezzi per calcolare gli indicatori. Riprova tra circa ${Math.ceil(missing * PRICE_INTERVAL_SEC / 60)} minuti.`;
 }
 
-const riskReward = Math.abs(takeProfit - entry) / Math.
-abs(entry - stopLoss);
-
-return {
-type: signal,
-confidence: confidence.toFixed(1),
-entry: entry.toFixed(2),
-stopLoss: stopLoss.toFixed(2),
-takeProfit: takeProfit.toFixed(2),
-rsi: rsi.toFixed(1),
-macd: macd.toFixed(2),
-trend: trend,
-momentum: momentum,
-sma20: sma20.toFixed(2),
-sma50: sma50.toFixed(2),
-riskReward: riskReward.toFixed(2)
-};
+async function upsertUser(msg) {
+  await db.query(
+    `INSERT INTO users (user_id, username, first_name) VALUES ($1, $2, $3)
+     ON CONFLICT (user_id) DO UPDATE SET username = $2, first_name = $3`,
+    [msg.from.id, msg.from.username || '', msg.from.first_name || 'Utente']
+  );
 }
 
-// COMANDI
+async function isPremium(userId) {
+  const r = await db.query(
+    'SELECT is_premium, subscription_end FROM users WHERE user_id = $1',
+    [userId]
+  );
+  const u = r.rows[0];
+  if (!u || !u.is_premium) return false;
+  return !u.subscription_end || new Date(u.subscription_end) > new Date();
+}
 
-bot.onText(//start/, async (msg) => {
-const chatId = msg.chat.id;
-const username = msg.from.username || ‘’;
-const firstName = msg.from.first_name || ‘Utente’;
+// Riserva un segnale in modo atomico; restituisce i segnali usati oggi o null se il limite è raggiunto.
+async function reserveFreeSignal(userId) {
+  const r = await db.query(
+    `UPDATE users SET signals_today = signals_today + 1
+     WHERE user_id = $1 AND signals_today < $2
+     RETURNING signals_today`,
+    [userId, FREE_SIGNALS_PER_DAY]
+  );
+  return r.rows[0] ? r.rows[0].signals_today : null;
+}
 
-try {
-await db.query(
-INSERT INTO users (user_id, username, first_name)  VALUES ($1, $2, $3)  ON CONFLICT (user_id) DO UPDATE  SET username = $2, first_name = $3,
-[chatId, username, firstName]
-);
-Go
-
-
-const welcomeMsg = `
+function formatSignal(s, title) {
+  const emoji = s.type === 'BUY' ? '🟢' : s.type === 'SELL' ? '🔴' : '🟡';
+  let text = `${emoji} <b>${title}</b> ${emoji}\n\n🎯 <b>${s.type}</b>`;
+  if (s.agreement) text += ` | concordanza indicatori ${s.agreement}%`;
+  text += `\n\n💰 Prezzo: ${usd(s.price)}\n`;
+  if (s.type !== 'HOLD') {
+    text += `📈 Entry: ${usd(s.price)}\n🛑 Stop Loss: ${usd(s.stopLoss)}\n🎯 Take Profit: ${usd(s.takeProfit)}\n⚖️ R/R: ${(TP_PCT / SL_PCT).toFixed(1)}:1\n`;
+  } else {
+    text += '🟡 Nessuna operazione: gli indicatori non sono allineati.\n';
+  }
+  text += `\n📊 <b>INDICATORI</b> (campioni ogni ${PRICE_INTERVAL_SEC}s)\n` +
+    `• RSI(14): ${s.rsi.toFixed(1)}\n` +
+    `• MACD: ${s.macd.toFixed(2)} (istogramma ${s.hist.toFixed(2)})\n` +
+    `• Trend: ${s.trend}\n• Momentum: ${s.momentum}\n` +
+    `• EMA 20: ${usd(s.ema20)}\n• EMA 50: ${usd(s.ema50)}\n\n` +
+    `⏰ ${new Date().toLocaleString('it-IT', { timeZone: TIMEZONE })}\n\n${DISCLAIMER}`;
+  return text;
+}
 
-🌟 *Benvenuto ${firstName}!* 🌟
+// Avvolge i gestori dei comandi: registra l'utente e intercetta gli errori.
+function command(regex, handler) {
+  bot.onText(regex, async (msg, match) => {
+    try {
+      await upsertUser(msg);
+      await handler(msg, match);
+    } catch (err) {
+      console.error(`Errore comando ${regex}:`, err);
+      send(msg.chat.id, '❌ Si è verificato un errore, riprova tra poco.').catch(() => {});
+    }
+  });
+}
 
-Sono il tuo assistente per il trading dell’oro (XAU/USD).
+// ─── COMANDI ───
+function registerCommands() {
+  command(/^\/start\b/, async msg => {
+    const name = esc(msg.from.first_name || 'Utente');
+    await send(msg.chat.id, `
+🌟 <b>Benvenuto ${name}!</b> 🌟
 
-📊 *Cosa posso fare:*
-• Analisi tecnica in tempo reale
-• Segnali BUY/SELL precisi
+Sono un assistente per l'analisi tecnica dell'oro (XAU/USD), basata sul prezzo spot reale.
+
+📊 <b>Cosa posso fare:</b>
+• Prezzo dell'oro aggiornato
+• Segnali BUY/SELL/HOLD da RSI, MACD ed EMA
 • Entry, Stop Loss, Take Profit
-• Indicatori: RSI, MACD, SMA
 
-💎 *GRATUITO:*
-✅ 3 segnali al giorno
-✅ Analisi tecnica base
+💎 <b>GRATUITO:</b> ${FREE_SIGNALS_PER_DAY} segnali al giorno
+🔥 <b>PREMIUM:</b> segnali illimitati e alert automatici
 
-🔥 *PREMIUM - 29€/mese:*
-✨ Segnali ILLIMITATI
-✨ Alert automatici
-✨ Win rate 68%
-✨ Supporto prioritario
-
-*Comandi:*
+<b>Comandi:</b>
 /prezzo - Prezzo oro
 /segnale - Ricevi segnale
-/analisi - Analisi completa
+/analisi - Analisi tecnica
 /premium - Info Premium
 /aiuto - Guida
 
-⚠️ Disclaimer: Solo info educative. Trading = rischi.
-`;
-JavaScript
-
-
-bot.sendMessage(chatId, welcomeMsg, { parse_mode: 'Markdown' });
+${DISCLAIMER}`);
+  });
 
-} catch (err) {
-console.error(‘Errore /start:’, err);
-}
-});
+  command(/^\/prezzo\b/, async msg => {
+    const p = currentPrice();
+    if (p === null) return send(msg.chat.id, '⏳ Prezzo non ancora disponibile, riprova tra un minuto.');
+    const when = lastPriceAt.toLocaleString('it-IT', { timeZone: TIMEZONE });
+    const stale = isPriceStale() ? '\n⏸️ <i>Prezzo non aggiornato di recente (mercato probabilmente chiuso).</i>' : '';
+    await send(msg.chat.id, `💰 <b>PREZZO ORO</b>\n\nXAU/USD: <b>${usd(p)}</b>\n🕐 ${when}${stale}`);
+  });
 
-bot.onText(//prezzo/, (msg) => {
-const chatId = msg.chat.id;
-bot.sendMessage(chatId, 💰 *PREZZO ORO*\n\nXAU/USD: *$${goldPrice.toFixed(2)}*, {
-parse_mode: ‘Markdown’
-});
-});
+  command(/^\/segnale\b/, async msg => {
+    const chatId = msg.chat.id;
+    const signal = generateSignal();
+    if (!signal) return send(chatId, notReadyMessage());
 
-bot.onText(//segnale/, async (msg) => {
-const chatId = msg.chat.id;
+    const premium = await isPremium(msg.from.id);
+    let used = null;
+    if (!premium) {
+      used = await reserveFreeSignal(msg.from.id);
+      if (used === null) {
+        return send(chatId, `⚠️ Hai usato i ${FREE_SIGNALS_PER_DAY} segnali gratuiti di oggi.\n\n💎 Con Premium sono illimitati: /premium`);
+      }
+    }
 
-try {
-const canReceive = await canReceiveSignal(chatId);
-JavaScript
-
-
-if (!canReceive) {
-  bot.sendMessage(chatId, 
-    `⚠️ Limite raggiunto! 3 segnali gratuiti usati.\n\n💎 Passa a PREMIUM per illimitati!\n/premium`, 
-    { parse_mode: 'Markdown' }
-  );
-  return;
-}
+    await db.query(
+      'INSERT INTO signals_sent (signal_type, price, confidence) VALUES ($1, $2, $3)',
+      [signal.type, signal.price, signal.agreement]
+    );
+    await send(chatId, formatSignal(signal, 'SEGNALE TRADING'));
+    if (!premium) {
+      await send(chatId, `ℹ️ Segnali rimanenti oggi: ${FREE_SIGNALS_PER_DAY - used}/${FREE_SIGNALS_PER_DAY}`);
+    }
+  });
 
-const signal = generateSignal();
-await incrementSignalCount(chatId);
+  command(/^\/analisi\b/, async msg => {
+    const s = generateSignal();
+    if (!s) return send(msg.chat.id, notReadyMessage());
+    await send(msg.chat.id, `
+📊 <b>ANALISI TECNICA</b>
 
-await db.query(
-  'INSERT INTO signals_sent (signal_type, price, confidence) VALUES ($1, $2, $3)',
-  [signal.type, goldPrice, signal.confidence]
-);
+💰 Prezzo: ${usd(s.price)}
 
-const emoji = signal.type === 'BUY' ? '🟢' : signal.type === 'SELL' ? '🔴' : '🟡';
+Trend: ${s.trend}
+Momentum: ${s.momentum}
 
-const signalMsg = `
+• RSI(14): ${s.rsi.toFixed(1)}
+• MACD: ${s.macd.toFixed(2)}
+• EMA 20: ${usd(s.ema20)}
+• EMA 50: ${usd(s.ema50)}
 
-${emoji} *SEGNALE TRADING* ${emoji}
+Per entry, stop loss e take profit usa /segnale.
 
-🎯 *${signal.type}* | ${signal.confidence}%
+${DISCLAIMER}`);
+  });
 
-💰 Prezzo: $${goldPrice.toFixed(2)}
-📈 Entry: $${signal.entry}
-🛑 Stop Loss: $${signal.stopLoss}
-🎯 Take Profit: $${signal.takeProfit}
-⚖️ R/R: ${signal.riskReward}:1
+  command(/^\/premium\b/, async msg => {
+    const contact = PREMIUM_CONTACT ? `💳 Per attivarlo contatta: ${esc(PREMIUM_CONTACT)}` : '💳 Le iscrizioni Premium non sono ancora aperte.';
+    await send(msg.chat.id, `
+💎 <b>PREMIUM</b>
 
-📊 *INDICATORI:*
-• RSI: ${signal.rsi}
-• MACD: ${signal.macd}
-• Trend: ${signal.trend}
-• Momentum: ${signal.momentum}
+✅ Segnali illimitati
+✅ Alert automatici ogni 4 ore quando gli indicatori sono allineati
 
-📌 SMA 20: $${signal.sma20}
-📌 SMA 50: $${signal.sma50}
+${contact}
+🆔 Il tuo ID: <code>${msg.from.id}</code>
 
-⏰ ${new Date().toLocaleTimeString(‘it-IT’)}
-`;
-JavaScript
-
-
-bot.sendMessage(chatId, signalMsg.trim(), { parse_mode: 'Markdown' });
+${DISCLAIMER}`);
+  });
 
-const userResult = await db.query(
-  'SELECT is_premium, signals_today FROM users WHERE user_id = $1',
-  [chatId]
-);
+  command(/^\/aiuto\b/, async msg => {
+    await send(msg.chat.id, `
+ℹ️ <b>GUIDA</b>
 
-if (!userResult.rows[0].is_premium) {
-  const remaining = 3 - userResult.rows[0].signals_today;
-  bot.sendMessage(chatId, 
-    `ℹ️ Rimanenti: ${remaining}/3\n\n💎 Premium = illimitati! /premium`,
-    { parse_mode: 'Markdown' }
-  );
-}
-
-} catch (err) {
-console.error(‘Errore /segnale:’, err);
-}
-});
-
-bot.onText(//analisi/, (msg) => {
-const chatId = msg.chat.id;
-const signal = generateSignal();
-
-const analysisMsg = `
-📊 *ANALISI TECNICA*
-
-💰 Prezzo: $${goldPrice.toFixed(2)}
-
-📈 ${signal.trend}
-${signal.momentum}
-
-• RSI: ${signal.rsi}
-• MACD: ${signal.macd}
-• SMA 20: $${signal.sma20}
-• SMA 50: $${signal.sma50}
-
-🎯 Raccomandazione: *${signal.type}*
-Confidenza: ${signal.confidence}%
-`;
-
-bot.sendMessage(chatId, analysisMsg.trim(), { parse_mode: ‘Markdown’ });
-});
-
-bot.onText(//premium/, (msg) => {
-const chatId = msg.chat.id;
-
-const premiumMsg = `
-💎 *DIVENTA PREMIUM!*
-
-🔥 Solo 29€/mese
-
-✨ *VANTAGGI:*
-✅ Segnali ILLIMITATI 24/7
-✅ Alert automatici istantanei
-✅ Win rate 68%
-✅ R/R medio 1:2.5
-✅ 8-12 segnali/giorno
-✅ Supporto prioritario
-
-🎁 *7 GIORNI GRATIS!*
-
-💳 Contatta: @[TUO_USERNAME]
-`;
-
-bot.sendMessage(chatId, premiumMsg.trim(), { parse_mode: ‘Markdown’ });
-});
-
-bot.onText(//aiuto/, (msg) => {
-const chatId = msg.chat.id;
-
-const helpMsg = `
-ℹ️ *GUIDA*
-
-*COMANDI:*
+<b>COMANDI:</b>
 /start - Inizia
 /prezzo - Prezzo oro
 /segnale - Segnale trading
 /analisi - Analisi tecnica
 /premium - Info Premium
+/mioid - Il tuo ID Telegram
 /aiuto - Questa guida
 
-*SEGNALI:*
-🟢 BUY = Compra
-🔴 SELL = Vendi
-🟡 HOLD = Aspetta
+<b>SEGNALI:</b>
+🟢 BUY = trend, MACD e RSI favorevoli al rialzo
+🔴 SELL = trend, MACD e RSI favorevoli al ribasso
+🟡 HOLD = indicatori non allineati, nessuna operazione
 
-⚠️ Disclaimer: Solo info educative.
-`;
+${DISCLAIMER}`);
+  });
 
-bot.sendMessage(chatId, helpMsg.trim(), { parse_mode: ‘Markdown’ });
-});
+  command(/^\/mioid\b/, async msg => {
+    await send(msg.chat.id, `🆔 Il tuo ID Telegram: <code>${msg.from.id}</code>`);
+  });
 
-// Segnali automatici Premium ogni 4 ore
-cron.schedule(‘0 */4 * * *’, async () => {
-try {
-console.log(‘🔔 Invio segnali Premium…’);
-JavaScript
-
-
-const premiumUsers = await db.query(
-  'SELECT user_id FROM users WHERE is_premium = TRUE'
-);
+  // ─── COMANDI ADMIN ───
+  const isAdmin = msg => ADMIN_ID !== null && msg.from.id === ADMIN_ID;
 
-if (premiumUsers.rows.length === 0) return;
+  command(/^\/attiva(?:\s+(\d+))?(?:\s+(\d+))?/, async (msg, m) => {
+    if (!isAdmin(msg)) return;
+    if (!m[1]) return send(msg.chat.id, 'Uso: /attiva &lt;user_id&gt; [giorni, predefinito 30]');
+    const days = Number(m[2] || 30);
+    const r = await db.query(
+      `UPDATE users SET is_premium = TRUE,
+         subscription_end = GREATEST(COALESCE(subscription_end, NOW()), NOW()) + make_interval(days => $2)
+       WHERE user_id = $1 RETURNING subscription_end`,
+      [m[1], days]
+    );
+    if (!r.rows[0]) return send(msg.chat.id, '❌ Utente non trovato: deve prima scrivere /start al bot.');
+    const end = new Date(r.rows[0].subscription_end).toLocaleDateString('it-IT', { timeZone: TIMEZONE });
+    await send(msg.chat.id, `✅ Premium attivo per ${m[1]} fino al ${end}`);
+    bot.sendMessage(m[1], `💎 Il tuo abbonamento Premium è attivo fino al ${end}. Grazie!`).catch(() => {});
+  });
 
-const signal = generateSignal();
+  command(/^\/disattiva(?:\s+(\d+))?/, async (msg, m) => {
+    if (!isAdmin(msg)) return;
+    if (!m[1]) return send(msg.chat.id, 'Uso: /disattiva &lt;user_id&gt;');
+    const r = await db.query(
+      'UPDATE users SET is_premium = FALSE, subscription_end = NULL WHERE user_id = $1',
+      [m[1]]
+    );
+    await send(msg.chat.id, r.rowCount ? `✅ Premium disattivato per ${m[1]}` : '❌ Utente non trovato.');
+  });
 
-if (signal.type !== 'HOLD' && parseFloat(signal.confidence) > 75) {
-  const emoji = signal.type === 'BUY' ? '🟢' : '🔴';
-  
-  const autoMsg = `
+  command(/^\/utenti\b/, async msg => {
+    if (!isAdmin(msg)) return;
+    const r = await db.query(
+      `SELECT COUNT(*) AS totale,
+              COUNT(*) FILTER (WHERE is_premium AND (subscription_end IS NULL OR subscription_end > NOW())) AS premium
+       FROM users`
+    );
+    await send(msg.chat.id, `👥 Utenti: ${r.rows[0].totale}\n💎 Premium attivi: ${r.rows[0].premium}`);
+  });
 
-🚨 *ALERT AUTOMATICO* 🚨
+  bot.on('polling_error', err => console.error('Polling error:', err.code, err.message));
+}
 
-${emoji} *${signal.type}* | ${signal.confidence}%
-
-💰 $${goldPrice.toFixed(2)}
-📈 Entry: $${signal.entry}
-🛑 SL: $${signal.stopLoss}
-🎯 TP: $${signal.takeProfit}
-
-RSI: ${signal.rsi} | MACD: ${signal.macd}
-${signal.trend}
-`;
-JavaScript
-
-
-  for (const user of premiumUsers.rows) {
+// ─── ATTIVITÀ PIANIFICATE ───
+function registerSchedules() {
+  // Reset segnali gratuiti a mezzanotte (ora italiana)
+  cron.schedule('0 0 * * *', async () => {
     try {
-      await bot.sendMessage(user.user_id, autoMsg.trim(), { parse_mode: 'Markdown' });
-      await new Promise(resolve => setTimeout(resolve, 100));
+      await db.query('UPDATE users SET signals_today = 0, last_signal_date = CURRENT_DATE');
+      await db.query(
+        `DELETE FROM price_history WHERE id NOT IN
+           (SELECT id FROM price_history ORDER BY recorded_at DESC LIMIT $1)`,
+        [HISTORY_SIZE]
+      );
+      console.log('🔄 Contatori resettati');
     } catch (err) {
-      console.error(`Errore invio a ${user.user_id}`);
+      console.error('Errore reset giornaliero:', err);
     }
-  }
-  
-  console.log(`✅ Inviato a ${premiumUsers.rows.length} utenti`);
+  }, { timezone: TIMEZONE });
+
+  // Alert automatici Premium ogni 4 ore
+  cron.schedule('0 */4 * * *', async () => {
+    try {
+      const signal = generateSignal();
+      if (!signal || signal.type === 'HOLD' || signal.agreement < 75) return;
+
+      const users = await db.query(
+        `SELECT user_id FROM users
+         WHERE is_premium = TRUE AND (subscription_end IS NULL OR subscription_end > NOW())`
+      );
+      if (!users.rows.length) return;
+
+      const text = formatSignal(signal, 'ALERT AUTOMATICO');
+      let sent = 0;
+      for (const u of users.rows) {
+        try {
+          await send(u.user_id, text);
+          sent++;
+        } catch (err) {
+          console.error(`Errore invio a ${u.user_id}:`, err.message);
+        }
+        await new Promise(r => setTimeout(r, 100));
+      }
+      console.log(`✅ Alert inviato a ${sent}/${users.rows.length} utenti Premium`);
+    } catch (err) {
+      console.error('Errore invio automatico:', err);
+    }
+  }, { timezone: TIMEZONE });
 }
 
-} catch (err) {
-console.error(‘Errore invio automatico:’, err);
+// ─── AVVIO ───
+async function main() {
+  await db.connect();
+  console.log('✅ Database connesso');
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      user_id BIGINT PRIMARY KEY,
+      username TEXT,
+      first_name TEXT,
+      is_premium BOOLEAN DEFAULT FALSE,
+      subscription_end TIMESTAMP,
+      signals_today INTEGER DEFAULT 0,
+      last_signal_date DATE DEFAULT CURRENT_DATE,
+      created_at TIMESTAMP DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS signals_sent (
+      id SERIAL PRIMARY KEY,
+      signal_type TEXT,
+      price DECIMAL,
+      confidence DECIMAL,
+      sent_at TIMESTAMP DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS price_history (
+      id SERIAL PRIMARY KEY,
+      price DECIMAL NOT NULL,
+      recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  console.log('✅ Tabelle pronte');
+
+  await loadHistory();
+  await fetchPrice();
+  setInterval(fetchPrice, PRICE_INTERVAL_SEC * 1000);
+
+  bot = new TelegramBot(BOT_TOKEN, { polling: true });
+  registerCommands();
+  registerSchedules();
+
+  // Piccolo server HTTP per il controllo di salute di Fly.io
+  http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, price: currentPrice(), samples: priceHistory.length }));
+  }).listen(PORT, () => console.log(`🌐 Health check sulla porta ${PORT}`));
+
+  const me = await bot.getMe();
+  console.log(`✅ Bot avviato: @${me.username}`);
 }
-});
 
-bot.on(‘polling_error’, (error) => {
-console.error(‘Polling error:’, error.code);
+main().catch(err => {
+  console.error('❌ Avvio fallito:', err);
+  process.exit(1);
 });
-
-console.log(‘✅ Bot avviato!’);
-console.log(‘📱 @oropro_9234_bot’);
